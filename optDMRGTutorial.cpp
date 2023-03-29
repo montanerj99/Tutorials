@@ -15,19 +15,22 @@ using Eigen::VectorXd;
 
 //Global variables
 const int D = {5};
-const int Dw = {5};
+const int Dw = {3};
 const int spin_deg = {2};
 const int mps_size = {3};
 
 //function declarations
 double evaluate(const Tensor<double,4>& mps, int *config);
+VectorXd get_state_vector(const Tensor<double,4>& mps);
 MatrixXd get_bond_matr(const Tensor<double,4>& mps, int site, int phys_index);
 Tensor<double,4> t_adjoint(const Tensor<double,4>& mps);
 double overlap(const Tensor<double,4>& mps2, const Tensor<double,4>& mps);
 Tensor<double,4> apply_MPO(const Tensor<double,4>& mps, const Tensor<double,5>& mpo);
 Tensor<double,4> compress(const Tensor<double,4>& mps);
-MatrixXd couple_phys_index(const Tensor<double,3>& site);
-Tensor<double,3> uncouple_phys_index(const MatrixXd& m, int site);
+MatrixXd couple_row_index(const Tensor<double,3>& site);
+Tensor<double,3> uncouple_row_index(const MatrixXd& m, int site);
+Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int site);
+Tensor<double,4> DMRG(const Tensor<double,5>& H, const Tensor<double,4>& i, const MatrixXd& idims);
 
 int main(){
   //store mps as degree 4 tensor, first index for the site, next two are bond indices, last is physical index
@@ -58,6 +61,18 @@ int main(){
   double o = overlap(mps1, mps2);
   printf("Overlap performed: %f\n",o);
 
+  Tensor<double,5> mpo(mps_size,Dw,Dw,spin_deg,spin_deg);
+  mpo.setRandom();
+
+  //double exp = overlap(mps1, apply_MPO(mps2,mpo));
+  //printf("Operator applied with expectation: %f\n", exp);
+
+  Tensor<double,4> can(mps_size,D,D,spin_deg);
+  for(int i=0; i<mps_size; i++){
+    can = mixed_canon(mps1,i);
+  }
+  printf("MPS put in canonical form\n");    
+
 }
 
 double evaluate(const Tensor<double,4>& mps, int *config){
@@ -70,7 +85,7 @@ double evaluate(const Tensor<double,4>& mps, int *config){
   }
 
   //stores bond matrix being multiplied
-  MatrixXd b(D,D);
+  MatrixXd b;
 
   for(int i=0; i<mps_size; i++){
 
@@ -80,6 +95,30 @@ double evaluate(const Tensor<double,4>& mps, int *config){
   }
 
   return t(0,0);
+}
+
+/*
+  Returns state vector of mps by evaluating for every configuration
+*/
+VectorXd get_state_vector(const Tensor<double,4>& mps){
+
+  VectorXd ret(int(pow(spin_deg,mps_size)));
+  int config[mps_size] = {0};
+  int j=0;
+
+  for(int i=0; i<int(pow(spin_deg,mps_size)); i++){
+
+    ret(i) = evaluate(mps, config);
+
+    config[0]++;
+    while(config[j] == spin_deg){
+      config[j] = 0;
+      config[j+1]++;
+      j++;
+    }
+    j=0;
+  }
+  return ret;
 }
 
 /*
@@ -94,7 +133,6 @@ MatrixXd get_bond_matr(const Tensor<double,4>& mps, int site, int phys_index){
       t(i,j) = mps(site, i, j, phys_index);
     }
   }
-
   return t;
 }
 
@@ -241,8 +279,8 @@ Tensor<double,4> apply_MPO(const Tensor<double,4>& mps, const Tensor<double,5>& 
         w3 = w4.chip(m,0);
         W = w3.chip(n,0);
 
-        Eigen::array<Eigen::IndexPair<int>,1> dims = {Eigen::IndexPair<int>(2,1)};
-        temp = M.contract(W, dims);
+        Eigen::array<Eigen::IndexPair<int>,1> dims = {Eigen::IndexPair<int>(1,2)};
+        temp = W.contract(M, dims);
 
         //fill block in larger tensor with result of contraction
         for(int l=0; l<spin_deg; l++){  
@@ -276,9 +314,7 @@ Tensor<double,4> compress(const Tensor<double,4>& mps){
   //stores result of svd before and after truncation
   MatrixXd U(D*Dw*spin_deg,D*Dw);
   MatrixXd V(D*Dw,D*Dw);
-  MatrixXd Vt(D,D*Dw);
   MatrixXd S(D*Dw,D*Dw);
-  MatrixXd St(D,D);
 
   //special structs for endpoints (first f, last l)
   MatrixXd fsite(spin_deg,D*Dw);
@@ -299,6 +335,7 @@ Tensor<double,4> compress(const Tensor<double,4>& mps){
   Tensor<double,3> prod(D,D*Dw,spin_deg);
 
   Eigen::array<Eigen::IndexPair<int>,1> dims = {Eigen::IndexPair<int>(1,0)};
+  Eigen::JacobiSVD<MatrixXd> svd;
 
   for(int i=0; i<mps_size-1; i++){
 
@@ -320,13 +357,17 @@ Tensor<double,4> compress(const Tensor<double,4>& mps){
       }
 
       //couple indices to form matrix
-      fsite = couple_phys_index(ftensor);
+      fsite = couple_row_index(ftensor);
 
       //perform svd; assign fU,V, and s
-      fsite.bdcSvd(Eigen::ComputeFullU| Eigen::ComputeFullV);
+      svd.compute(fsite, Eigen::ComputeFullU|Eigen::ComputeFullV);
+      S = svd.singularValues().asDiagonal();
+      fU = svd.matrixU();
+      V = svd.matrixV().transpose();
+  
 
       //uncouple physical index, copy first D values in bond vector to ret struct
-      fA = uncouple_phys_index(fU, i);
+      fA = uncouple_row_index(fU, i);
       for(int m=0; m<D; m++){
         for(int k=0; k<spin_deg; k++){
           ret(i,0,m,k) = fA(0,m,k);
@@ -337,12 +378,15 @@ Tensor<double,4> compress(const Tensor<double,4>& mps){
     //general case for non-endpoint bonds
     else{
 
-      site = couple_phys_index(prod);
+      site = couple_row_index(prod);
       //perform svd; assign U,V, and S
-      site.bdcSvd(Eigen::ComputeFullU| Eigen::ComputeFullV);
+      svd.compute(site, Eigen::ComputeFullU|Eigen::ComputeFullV);
+      S = svd.singularValues().asDiagonal();
+      U = svd.matrixU();
+      V = svd.matrixV().transpose();
 
       //uncouple physical index and copy first DxD entries of bond matrices to ret
-      A = uncouple_phys_index(U, i);
+      A = uncouple_row_index(U, i);
       for(int m=0; m<D; m++){
         for(int n=0; n<D; n++){
           for(int k=0; k<spin_deg; k++){
@@ -399,9 +443,9 @@ Tensor<double,4> compress(const Tensor<double,4>& mps){
 
 /*
   Couples physical index of site tensor with a bond index to make a matrix
-  couples withe the row index for left normalization
+  couples with the row index for left normalization
 */
-MatrixXd couple_phys_index(const Tensor<double,3>& site){
+MatrixXd couple_row_index(const Tensor<double,3>& site){
 
   MatrixXd ret(site.dimension(0)*spin_deg, site.dimension(1));
 
@@ -419,10 +463,9 @@ MatrixXd couple_phys_index(const Tensor<double,3>& site){
 
 /*
   uncouples physical index from bond index to make a tensor
-  copies result into corresponding site in mps tensor
-  returns 1 if successful, -1 if not
+  uncouples with row index
 */
-Tensor<double,3> uncouple_phys_index(const MatrixXd& m, int site){
+Tensor<double,3> uncouple_row_index(const MatrixXd& m, int site){
 
   Tensor<double,3> ret(D*Dw,D*Dw,spin_deg);
   int dim0 = D*Dw;
@@ -440,4 +483,358 @@ Tensor<double,3> uncouple_phys_index(const MatrixXd& m, int site){
   }
 
   return ret;
+}
+
+/*
+  Puts input mps in mixed canonical form around input site index
+*/
+Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
+
+  Tensor<double,4> ret(mps_size,D,D,spin_deg);
+  MatrixXd U;
+  MatrixXd S;
+  MatrixXd V;
+  MatrixXd site(spin_deg,D);
+
+  //SV stores contraction of S and V matrices in a Tensor
+  //will use same struct for right canonization even though it's technically US
+  Tensor<double,2> SV(D,D);
+  Tensor<double,3> next(D,D,spin_deg);
+  //SV contracted with next to produce prod
+  //one for left (l) and right(r) canonization
+  Tensor<double,3> lprod(D,D,spin_deg);
+  Tensor<double,3> rprod(D,D,spin_deg);
+
+  Eigen::JacobiSVD<MatrixXd> svd;
+  Eigen::array<Eigen::IndexPair<int>,1> dims = {Eigen::IndexPair<int>(1,0)};
+  
+  //copy initial site in mps into site matrix
+  //couple physical index with row index
+  for(int i=0; i<D; i++){
+    for(int j=0; j<spin_deg; j++){
+      site(j,i) = mps(0,0,i,j);
+    }
+  }
+
+  //PERFORM LEFT CANONIZATION
+  for(int i=0; i<center; i++){
+
+    //fist couple site will have rectangular bond matrices
+    if(pow(spin_deg,i) <= D){
+
+      //resize necessary matrices
+      U.resize(pow(spin_deg,i+1),pow(spin_deg,i+1));
+      S.resize(pow(spin_deg,i+1),D);
+      V.resize(D,D);
+
+      //if not first iteration, copy previous result tensor into site matrix
+      //coupling physical index with the row index
+      if(i != 0){
+        site.resize(pow(spin_deg,i+1),D);
+        for(int m=0; m<pow(spin_deg,i); m++){
+          for(int n=0; n<site.cols(); n++){
+            for(int k=0; k<spin_deg; k++){
+              site( int(U.cols()/spin_deg)*k + m, n) = lprod(m,n,k);
+            }
+          }
+        }
+      }
+
+      //perform SVD on site matrix, assign U,S,V
+      svd.compute(site, Eigen::ComputeFullU|Eigen::ComputeFullV);
+      S = svd.singularValues().asDiagonal();
+      U = svd.matrixU();
+      V = svd.matrixV().transpose();
+
+      //case if site is last non-square matrix from left in canonized mps
+      if(pow(spin_deg,i+1) > D){
+
+        //In this case S.rows > S.cols so we can discard all but the first D columns of U
+
+        //Copy just first D columns of U into ret tensor, uncouple physical index from row index
+        for(int m=0; m<pow(spin_deg,i); m++){
+          for(int n=0; n<D; n++){
+            for(int k=0; k<spin_deg; k++){
+              ret(i,m,n,k) = U(k*int(U.cols()/spin_deg) + m, n);
+            }
+          }
+        }
+
+        //fill SV tensor from S and V matrices
+        SV = Tensor<double,2>(D,D);
+        for(int m=0; m<D; m++){
+          for(int n=0; n<D; n++){
+            SV(m,n) = S(m,m)*V(m,n);
+          }
+        }
+
+        //resize matrices for the remaining iterations
+        U.resize(spin_deg*D,spin_deg*D);
+        S.resize(spin_deg*D,D);
+        V.resize(D,D);
+        site.resize(spin_deg*D,D);
+        lprod = Tensor<double,3>(D,D,spin_deg);
+
+      }
+      //case if next site in canonized mps is also non-square
+      else{
+
+        //copy U into ret Tensor, uncouple physical index
+        for(int m=0; m<pow(spin_deg,i); m++){
+          for(int n=0; n<U.cols(); n++){
+            for(int k=0; k<spin_deg; k++){
+              ret(i,m,n,k) = U(k*int(U.cols()/spin_deg) + m, n);
+            }
+          }
+        }
+
+        //fill SV tensor from S and V matrices
+        SV = Tensor<double,2>(pow(spin_deg,i+1),D);
+        for(int m=0; m<S.rows(); m++){
+          for(int n=0; n<V.cols(); n++){
+            SV(m,n) = V(m,n)*S(m,m);
+          }
+        }
+      }
+    }
+
+  
+    //general case for square DxD bond matrix
+    else{
+
+      //copy previous result to site matrix, coupling physical with row index
+      for(int m=0; m<D; m++){
+        for(int n=0; n<D; n++){
+          for(int k=0; k<spin_deg; k++){
+            site(D*k + m, n) = lprod(m,n,k);
+          }
+        }
+      }
+
+      //perform SVD on site matrix, assign U,S,V
+      svd.compute(site, Eigen::ComputeFullU|Eigen::ComputeFullV);
+      S = svd.singularValues().asDiagonal();
+      U = svd.matrixU();
+      V = svd.matrixV().transpose();
+
+      //copy U into ret tensor, uncoupling physical index
+      //also fill SV tensor from corresponding matrices
+      for(int m=0; m<D; m++){
+        for(int n=0; n<D; n++){
+          for(int k=0; k<spin_deg; k++){
+            ret(i,m,n,k) = U(D*k+m,n);
+          }
+          SV(m,n) = S(m,m)*V(m,n);
+        }
+      }
+    }
+
+    //if center is last site, just return left canonized state
+    if(i+1 == center && center == mps_size-1){
+
+      Tensor<double,3> lsite(D,1,spin_deg);
+      for(int m=0; m<D; m++){
+        for(int k=0; k<spin_deg; k++){
+          lsite(m,0,k) = mps(mps_size-1,m,0,k);
+        }
+      }
+      lprod = SV.contract(lsite,dims);
+      for(int m=0; m<D; m++){
+        for(int k=0; k<spin_deg; k++){
+          ret(mps_size-1,m,0,k) = lprod(m,0,k);
+        }
+      }
+      return ret;
+    }
+
+    if(pow(spin_deg,i+1) <= D){
+
+      lprod = Tensor<double,3>(pow(spin_deg,i+1),D,spin_deg);
+    }
+
+    //contract SV with next site in mps
+    next = mps.chip(i+1,0);
+    lprod = SV.contract(next, dims);
+
+  }
+
+  //copy last site in mps to site matrix
+  site.resize(D,spin_deg);
+  for(int i=0; i<D; i++){
+    for(int k=0; k<spin_deg; k++){
+      site(i,k) = mps(mps_size-1,i,0,k);
+    }
+  }
+
+  //PERFORM RIGHT CANONIZATION
+  for(int i=mps_size-1; i> center; i--){
+
+    //first couple resulting matrices will be rectangular
+    if(pow(spin_deg, mps_size-i-1) <= D){
+
+      //resize necessary matrices
+      U.resize(D,D);
+      S.resize(D,pow(spin_deg,mps_size-i));
+      V.resize(pow(spin_deg,mps_size-i),pow(spin_deg,mps_size-i));
+
+      //if not the first iteration, copy previous result into site matrix
+      //coupling physical index with column index
+      if(i != mps_size-1){
+        site.resize(D,pow(spin_deg,mps_size-i));
+        for(int m=0; m<D; m++){
+          for(int n=0; n<pow(spin_deg,mps_size-i-1); n++){
+            for(int k=0; k<spin_deg; k++){
+              site(m, k*int(V.cols()/spin_deg)+n) = rprod(m,n,k);
+            }
+          }
+        }
+      }
+
+      //perform SVD on site matrix, assign U,S,V
+      svd.compute(site, Eigen::ComputeFullU|Eigen::ComputeFullV);
+      S = svd.singularValues().asDiagonal();
+      U = svd.matrixU();
+      V = svd.matrixV().transpose();
+
+      //case if this site is last rectangular bond matrix in canonized mps
+      if(pow(spin_deg,mps_size-i) > D){
+
+        //in this case S.cols > S.rows so we can copy just the first D rows of V
+        //uncoupling the physical index from the column
+        SV = Tensor<double,2>(D,D);
+        for(int m=0; m<D; m++){
+          for(int n=0; n<pow(spin_deg, mps_size-i-1); n++){
+            for(int k=0; k<spin_deg; k++){
+              ret(i,m,n,k) = V(m, k*int(V.cols()/spin_deg) + n);
+            }
+          }
+          //also fill SV tensor
+          for(int n=0; n<D; n++){
+            SV(m,n) = U(m,n)*S(n,n);
+          }
+        }
+
+        //resize matrices for remaining iterations
+        U.resize(D,D);
+        S.resize(D,spin_deg*D);
+        V.resize(spin_deg*D,spin_deg*D);
+        site.resize(D,D*spin_deg);
+        rprod = Tensor<double,3>(D,D,spin_deg);
+      }
+
+      //case if this site is not last rectangular matrix
+      else{
+
+        //copy V into ret tensor, uncoupling physical index
+        for(int m=0; m<pow(spin_deg,mps_size-i); m++){
+          for(int n=0; n<pow(spin_deg,mps_size-i-1); n++){
+            for(int k=0; k<spin_deg; k++){
+              ret(i,m,n,k) = V(m,k*int(V.cols()/spin_deg)+n);
+            }
+          }
+        }
+
+        //fill SV tensor (technically US)
+        SV = Tensor<double,2>(D,pow(spin_deg,mps_size-i));
+        for(int m=0; m<U.rows(); m++){
+          for(int n=0; n<S.cols(); n++){
+            SV(m,n) = U(m,n)*S(n,n);
+          }
+        }
+      }
+    }
+
+    //case for general, square matrix at resulting site
+    else{
+
+      //copy previous result in site matrix
+      for(int m=0; m<D; m++){
+        for(int n=0; n<D; n++){
+          for(int k=0; k<spin_deg; k++){
+            site(m, D*k+n) = rprod(m,n,k);
+          }
+        }
+      }
+
+      //perform SVD on site matrix, assign U,S,V
+      svd.compute(site, Eigen::ComputeFullU|Eigen::ComputeFullV);
+      S = svd.singularValues().asDiagonal();
+      U = svd.matrixU();
+      V = svd.matrixV().transpose();
+
+      //copy first D rows of V into ret tensor, uncoupling physical index
+      for(int m=0; m<D; m++){
+        for(int n=0; n<D; n++){
+          for(int k=0; k<spin_deg; k++){
+            ret(i,m,n,k) = V(m,D*k + n);
+          }
+        }
+      }
+
+      //prepare SV tensor from resulting matrices
+      for(int m=0; m<D; m++){
+        for(int n=0; n<D; n++){
+          SV(m,n) = U(m,n)*S(m,m);
+        }
+      }
+    }
+
+    //if iterating more, update rprod by contracting SV with next site
+    if(i != center + 1){
+      next = mps.chip(i,0);
+
+      if(pow(spin_deg,mps_size-i) <= D){
+        rprod = Tensor<double,3>(D,pow(spin_deg,mps_size-i),spin_deg);
+      }
+      rprod = next.contract(SV, dims);
+    }
+
+    //if center is at left end, return right-canonized state
+    if(i == center + 1 && center == 0){
+
+      Tensor<double,3> fsite(1,D,spin_deg);
+      for(int m=0; m<D; m++){
+        for(int k=0; k<spin_deg; k++){
+          fsite(0,m,k) = mps(0,0,m,k);
+        }
+      }
+
+      rprod = fsite.contract(SV,dims);
+
+      //copy result to first site of ret and return
+      for(int m=0; m<D; m++){
+        for(int k=0; k<spin_deg; k++){
+          ret(0,0,m,k) = rprod(0,m,k);
+        }
+      }
+      return ret;
+
+    }
+
+  }
+
+  //at this point entire mps is canonized except for centered site
+  //contraction of lprod and SV will give the final site
+  rprod = lprod.contract(SV,dims);
+
+  //copy result into center site and return
+  for(int i=0; i<D; i++){
+    for(int j=0; j<D; j++){
+      for(int k=0; k<spin_deg; k++){
+        ret(center,i,j,k) = rprod(i,j,k);
+      }
+    }
+  }
+  return ret;
+}
+
+/*
+  Performes DMRG algorithm, returns ground state given a Hamiltonian and an initial guess
+*/
+Tensor<double,4> DMRG(const Tensor<double,5>& H, const Tensor<double,4>& i, const MatrixXd& idims){
+
+  Tensor<double,4> mps(mps_size,D,D,spin_deg);
+  return mps;
+
+
 }
