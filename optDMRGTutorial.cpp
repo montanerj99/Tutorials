@@ -17,20 +17,24 @@ using Eigen::VectorXd;
 const int D = {5};
 const int Dw = {3};
 const int spin_deg = {2};
-const int mps_size = {3};
+const int mps_size = {6};
 
 //function declarations
 double evaluate(const Tensor<double,4>& mps, int *config);
 VectorXd get_state_vector(const Tensor<double,4>& mps);
-MatrixXd get_bond_matr(const Tensor<double,4>& mps, int site, int phys_index);
-Tensor<double,4> t_adjoint(const Tensor<double,4>& mps);
 double overlap(const Tensor<double,4>& mps2, const Tensor<double,4>& mps);
 Tensor<double,4> apply_MPO(const Tensor<double,4>& mps, const Tensor<double,5>& mpo);
 Tensor<double,4> compress(const Tensor<double,4>& mps);
 MatrixXd couple_row_index(const Tensor<double,3>& site);
 Tensor<double,3> uncouple_row_index(const MatrixXd& m, int site);
-Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int site);
 Tensor<double,4> DMRG(const Tensor<double,5>& H, const Tensor<double,4>& i, const MatrixXd& idims);
+
+//functions that account for non-square bond matrices at ends
+int min(int a, int b);
+int *get_dims(int site, int center);
+Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int site);
+Tensor<double,4> t_adjoint(const Tensor<double,4>& mps, int center);
+MatrixXd get_bond_matr(const Tensor<double,4>& mps, int site, int phys_index, int center);
 
 int main(){
   //store mps as degree 4 tensor, first index for the site, next two are bond indices, last is physical index
@@ -54,24 +58,30 @@ int main(){
 
   printf("MPS generated successfully\n");
 
-  int config[3] = {0,1,1};
-  double eval = evaluate(mps1, config);
-  printf("MPS evaluated at [0,1,1]: %f\n",eval);
+  
+  
+  // int config[3] = {0,1,1};
+  // double eval = evaluate(mps1, config);
+  // printf("MPS evaluated at [0,1,1]: %f\n",eval);
 
-  double o = overlap(mps1, mps2);
-  printf("Overlap performed: %f\n",o);
+  // double o = overlap(mps1, mps2);
+  // printf("Overlap performed: %f\n",o);
 
-  Tensor<double,5> mpo(mps_size,Dw,Dw,spin_deg,spin_deg);
-  mpo.setRandom();
+  // Tensor<double,5> mpo(mps_size,Dw,Dw,spin_deg,spin_deg);
+  // mpo.setRandom();
 
   //double exp = overlap(mps1, apply_MPO(mps2,mpo));
   //printf("Operator applied with expectation: %f\n", exp);
 
   Tensor<double,4> can(mps_size,D,D,spin_deg);
-  for(int i=0; i<mps_size; i++){
-    can = mixed_canon(mps1,i);
-  }
-  printf("MPS put in canonical form\n");    
+  // for(int i=0; i<mps_size; i++){
+  //   can = mixed_canon(mps1,i);
+  // }
+  can = mixed_canon(mps1,2);
+  //printf("MPS put in canonical form\n");    
+
+  Tensor<double,4> adj(mps_size,D,D,spin_deg);
+  adj = t_adjoint(can, 2);
 
 }
 
@@ -89,7 +99,7 @@ double evaluate(const Tensor<double,4>& mps, int *config){
 
   for(int i=0; i<mps_size; i++){
 
-    b = get_bond_matr(mps, i, config[i]);
+    //b = get_bond_matr(mps, i, config[i]);
     //multiply bond matrix with current product
     t = t*b;
   }
@@ -122,41 +132,139 @@ VectorXd get_state_vector(const Tensor<double,4>& mps){
 }
 
 /*
-  returns mps bond matrix for specific site and physical index
+  Helper function for get_dims to return min of two ints
 */
-MatrixXd get_bond_matr(const Tensor<double,4>& mps, int site, int phys_index){
-
-  MatrixXd t(D,D);
-
-  for(int i=0; i < D; i++){
-    for(int j = 0; j < D; j++){
-      t(i,j) = mps(site, i, j, phys_index);
-    }
-  }
-  return t;
+int min(int a, int b){
+  if(a >= b){return b;}
+  else{return a;}
 }
 
 /*
-  returns mps with adjoint taken on all bond matrices
+  Returns the dimensions of a bond matrix at given site in a mixed-canonized mps
+  output is given as a tuple with first value being # rows, second is # cols
+  only works for mps size > 6
+*/
+int *get_dims(int site, int center){
+
+  int *ret = NULL;
+  ret = new int[2];
+
+  //if far from the ends, the bond matrices are square
+  if(pow(2,site) >= D && pow(2,mps_size-1-site) >= D){
+    ret[0] = D;
+    ret[1] = D;
+    return ret;
+  }
+  
+  //case where mps is large enough to contain DxD matrices
+  if( (pow(2,site) < D) != (pow(2,mps_size-1-site) < D)){
+
+    //bond matrix is on the left end
+    if(pow(2,site) < D){
+
+      //if still further to the right than the center, bond matrix is DxD
+      if(site > center){
+        ret[0] = D;
+        ret[1] = D;
+        return ret;
+      }
+
+      //if site is to the left of center, dims will be sequential powers of 2
+      //last nonsquare matrix will have D columns
+      if(site < center){
+        ret[0] = pow(2,site);
+        ret[1] = min(pow(2,site+1), D);
+        return ret;
+      }
+
+      if(site == center){
+        ret[0] = pow(2,site);
+        ret[1] = D;
+        return ret;
+      }
+    }
+    //bond matrix on the right end
+    if(pow(2,mps_size-1-site) < D){
+
+      if(site < center){
+        ret[0] = D;
+        ret[1] = D;
+        return ret;
+      }
+
+      if(site > center){
+        ret[0] = min(pow(2,mps_size-site),D);
+        ret[1] = pow(2,mps_size-site-1);
+        return ret;
+      }
+
+      if(site == center){
+        ret[0] = D;
+        ret[1] = pow(2,mps_size-site-1);
+        return ret;
+      }
+    }
+  }
+  //shouldn't reach this point
+  ret[0] = -1;
+  return ret;
+}
+
+
+/*
+  returns mps bond matrix for specific site and physical index
+  mps must be in canonized form with center passed as input
+*/
+MatrixXd get_bond_matr(const Tensor<double,4>& mps, int site, int phys_index, int center){
+
+  int *dims = NULL;
+  dims = get_dims(site, center);
+  MatrixXd ret(dims[0],dims[1]);
+
+  //ensure get_dims was successful
+  if(dims[0] == -1){
+    ret(0,0) = -1;
+    return ret;
+  }
+
+  for(int i=0; i<dims[0]; i++){
+    for(int j=0; j<dims[1]; j++){
+      ret(i,j) = mps(site,i,j,phys_index);
+    }
+  }
+
+  return ret;
+}
+
+/*
+  returns mps in mixed canonized form with adjoint taken on all bond matrices
   first/last sites will switch from row/column vector to column/row vector
 */
-Tensor<double,4> t_adjoint(const Tensor<double,4>& mps){
+Tensor<double,4> t_adjoint(const Tensor<double,4>& mps, int center){
 
-  MatrixXd b(D,D);
+  MatrixXd b;
   Tensor<double,4> t(mps_size,D,D,spin_deg);
+  int *dims = NULL;
+
+  //ensure valid center, cannot be an end point
+  if(center <= 0 || center <= mps_size-1){
+    t(0,0,0,0) = -1;
+    return t;
+  }
 
   //loop through sites and physical index
   for(int i=0; i<mps_size; i++){
+
+    dims = get_dims(i, center);
+    b.resize(dims[0],dims[1]);
+
     for(int j=0; j<spin_deg; j++){
 
       //get current bond matrix in loop, take adjoint
-      b = get_bond_matr(mps, i, j);
-      b.adjointInPlace();
-
-      //copy matrix into return tensor
-      for(int m=0; m<D; m++){
-        for(int n=0; n<D; n++){
-          t(i,m,n,j) = b(m,n);
+      b = get_bond_matr(mps, i, j, center);
+      for(int m=0; m<dims[0]; m++){
+        for(int n=0; n<dims[1]; n++){
+          t(i,n,m,j) = b(m,n);
         }
       }
     }
@@ -171,7 +279,7 @@ Tensor<double,4> t_adjoint(const Tensor<double,4>& mps){
 double overlap(const Tensor<double,4>& mps2, const Tensor<double,4>& mps){
 
   Tensor<double,4> adj(mps_size,D,D,spin_deg);
-  adj = t_adjoint(mps2);
+  //adj = t_adjoint(mps2);
 
   //structs to store matrices for multiplication
   MatrixXd tot(D,D);
@@ -219,8 +327,8 @@ double overlap(const Tensor<double,4>& mps2, const Tensor<double,4>& mps){
 
       //otherwise just perform multiplication with previous result and current bond matrices
       else{
-        b1 = get_bond_matr(adj,i,j);   
-        b2 = get_bond_matr(mps,i,j);
+        //b1 = get_bond_matr(adj,i,j);   
+        //b2 = get_bond_matr(mps,i,j);
         pr = b1*tot*b2;
 
         //copy values into temp struct
