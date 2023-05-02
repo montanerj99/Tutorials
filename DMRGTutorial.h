@@ -15,23 +15,16 @@ using Eigen::VectorXd;
 
 //Global variables
 const int D = {4};
-const int Dw = {3};
 const int spin_deg = {2};
 const int mps_size = {5};
 
-//function declarations
-Tensor<double,4> apply_MPO(const Tensor<double,4>& mps, const Tensor<double,5>& mpo);
-Tensor<double,4> compress(const Tensor<double,4>& mps);
-MatrixXd couple_row_index(const Tensor<double,3>& site);
-Tensor<double,3> uncouple_row_index(const MatrixXd& m, int site);
-Tensor<double,4> DMRG(const Tensor<double,5>& H, const Tensor<double,4>& i);
 
-//functions that account for non-square bond matrices at ends
+//function declarations
 double evaluate(const Tensor<double,4>& mps, int *config, int center);
 VectorXd get_state_vector(const Tensor<double,4>& mps, int center);
 int min(int a, int b);
 int *get_dims(int site, int center);
-Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int site);
+Tensor<double,4> mps_mixed_canon(const Tensor<double,4>& mps, int site);
 Tensor<double,4> t_adjoint(const Tensor<double,4>& mps, int center);
 MatrixXd get_adj_bond_matr(const Tensor<double,4>& mps, int site, int phys_index, int center);
 MatrixXd get_bond_matr(const Tensor<double,4>& mps, int site, int phys_index, int center);
@@ -336,7 +329,6 @@ double overlap(const Tensor<double,4>& mps2, const Tensor<double,4>& mps, int ce
         b2 = get_bond_matr(mps,i,j,center);
         pr = b1*tot*b2;
         
-        
         //copy values into temp struct
         for(int m=0; m<dims[1]; m++){
           for(int n=0; n<dims[1]; n++){
@@ -348,7 +340,7 @@ double overlap(const Tensor<double,4>& mps2, const Tensor<double,4>& mps, int ce
 
     //sum matrices from all physical indeces to update tot
     tot.resize(dims[1],dims[1]);
-    tot.Zero(dims[1],dims[1]);
+    tot.setZero(dims[1],dims[1]);
     for(int j=0; j<spin_deg; j++){
       for(int m=0; m<dims[1]; m++){
         for(int n=0; n<dims[1]; n++){
@@ -363,247 +355,9 @@ double overlap(const Tensor<double,4>& mps2, const Tensor<double,4>& mps, int ce
 
 
 /*
-  returns resulting mps from application of an mpo
-  performs the tensor product as well as the renornalization back to
-  an mps with bond dimension D
-*/
-Tensor<double,4> apply_MPO(const Tensor<double,4>& mps, const Tensor<double,5>& mpo){
-
-  //stores uncompressed product
-  Tensor<double,4> prod(mps_size,D*Dw,D*Dw,spin_deg);
-
-  //struct to store results of tensor contraction at each block
-  Tensor<double,3> temp(D,D,spin_deg);
-
-  Tensor<double,2> W(spin_deg,spin_deg);
-  Tensor<double,3> M(D,D,spin_deg);
-  Tensor<double,4> w4(D,D,spin_deg,spin_deg);
-  Tensor<double,3> w3(D,spin_deg,spin_deg);
-
-  //loop through sites of mps
-  for(int i=0; i<mps_size; i++){
-
-    //fill blocks of larger matrix
-    //these loops are over global indices of block location
-    for(int m=0; m<Dw; m++){
-      for(int n=0; n<Dw; n++){
-
-        //create tensors to perform contraction
-        M = mps.chip(i,0);
-        w4 = mpo.chip(i,0);
-        w3 = w4.chip(m,0);
-        W = w3.chip(n,0);
-
-        Eigen::array<Eigen::IndexPair<int>,1> dims = {Eigen::IndexPair<int>(1,2)};
-        temp = W.contract(M, dims);
-
-        //fill block in larger tensor with result of contraction
-        for(int l=0; l<spin_deg; l++){  
-          for(int j=0; j<D; j++){
-            for(int k=0; k<D; k++){
-              prod(i,m*D+j,n*D+k,l) = temp(j,k,l);     
-            }
-          }
-        }
-      }
-    }
-  }
-
-  Tensor<double,4> ret(mps_size,D,D,spin_deg);
-  ret = compress(prod);
-  return ret;   
-}
-
-
-/*
-  Compresses MPS with bond dimension D*Dw down to dimension D
-  Done by performing SVD iteratively left to right
-  Input mps should be (mps_size, D*Dw, D*Dw, spin_deg) tensor
-  Output mps should be (mps_size,D,D,spin_deg) tensor
-*/
-Tensor<double,4> compress(const Tensor<double,4>& mps){
-
-  Tensor<double,4> ret(mps_size,D,D,spin_deg);
-  MatrixXd site(D*Dw*spin_deg,D*Dw);
-
-  //stores result of svd before and after truncation
-  MatrixXd U(D*Dw*spin_deg,D*Dw);
-  MatrixXd V(D*Dw,D*Dw);
-  MatrixXd S(D*Dw,D*Dw);
-
-  //special structs for endpoints (first f, last l)
-  MatrixXd fsite(spin_deg,D*Dw);
-  Tensor<double,3> ftensor(1,D*Dw,spin_deg);
-  MatrixXd fU(spin_deg,D*Dw);
-  Tensor<double,3> fA(1,D*Dw,spin_deg);
-  Tensor<double,3> last(D*Dw,1,spin_deg);
-  Tensor<double,3> lprod(D,0,spin_deg);
-  
-
-  //next site of mps to contract with U and V
-  Tensor<double,3> next(D*Dw,D*Dw,spin_deg);
-  //SV product stored in tensor to contract with next
-  Tensor<double,2> SV(D,D*Dw);
-  //uncoupled, canonized site to be truncated and copied into ret struct
-  Tensor<double,3> A(D*Dw,D*Dw,spin_deg);
-  //stores result of contraction with SV and next, then used in next iteration
-  Tensor<double,3> prod(D,D*Dw,spin_deg);
-
-  Eigen::array<Eigen::IndexPair<int>,1> dims = {Eigen::IndexPair<int>(1,0)};
-  Eigen::JacobiSVD<MatrixXd> svd;
-
-  for(int i=0; i<mps_size-1; i++){
-
-    //PERFORM SVD, DEAL WITH LEFT SIDE, ASSIGN RETURN VALUES FOR THE SITE
-
-    //handle endpoint separately
-    if(i == 0){
-
-      S.resize(D*Dw, D*Dw);
-      V.resize(D*Dw, D*Dw);
-
-      //Eigen::BDCSVD< MatrixXd, Eigen::ComputeFullU| Eigen::ComputeFullV>::compute(site);
-
-      //copy first site into ftensor struct
-      for(int m=0; m<D*Dw; m++){
-        for(int k=0; k<spin_deg; k++){
-          ftensor(0,m,k) = mps(i,0,m,k);
-        }
-      }
-
-      //couple indices to form matrix
-      fsite = couple_row_index(ftensor);
-
-      //perform svd; assign fU,V, and s
-      svd.compute(fsite, Eigen::ComputeFullU|Eigen::ComputeFullV);
-      S = svd.singularValues().asDiagonal();
-      fU = svd.matrixU();
-      V = svd.matrixV().transpose();
-  
-
-      //uncouple physical index, copy first D values in bond vector to ret struct
-      fA = uncouple_row_index(fU, i);
-      for(int m=0; m<D; m++){
-        for(int k=0; k<spin_deg; k++){
-          ret(i,0,m,k) = fA(0,m,k);
-        }
-      }
-    }
-
-    //general case for non-endpoint bonds
-    else{
-
-      site = couple_row_index(prod);
-      //perform svd; assign U,V, and S
-      svd.compute(site, Eigen::ComputeFullU|Eigen::ComputeFullV);
-      S = svd.singularValues().asDiagonal();
-      U = svd.matrixU();
-      V = svd.matrixV().transpose();
-
-      //uncouple physical index and copy first DxD entries of bond matrices to ret
-      A = uncouple_row_index(U, i);
-      for(int m=0; m<D; m++){
-        for(int n=0; n<D; n++){
-          for(int k=0; k<spin_deg; k++){
-            ret(i,m,n,k) = A(m,n,k);
-          }
-        }
-      }
-    }
-
-    //DEAL WITH RIGHT HAND SIDE, PREPARE UPDATED SITE FOR NEXT ITERATION
-
-    //truncate S and V
-    V.conservativeResize(D,D*Dw);
-    S.conservativeResize(D,D);
-
-    //use these to populate SV
-    for(int m=0; m<D; m++){
-      for(int n=0; n<D*Dw; n++){
-        SV(m,n) = S(m,m)*V(m,n);
-      }
-    }
-
-    //case to handle last site
-    if(i == mps_size-2){
-
-      //copy values from mps into last struct
-      for(int m=0; m<D*Dw; m++){
-        for(int k=0; k<spin_deg; k++){
-          last(m,0,k) = mps(i,m,0,k);
-        }
-      }
-      
-      lprod = SV.contract(last, dims);
-
-      //copy result into last site of ret
-      for(int m=0; m<D; m++){
-        for(int k=0; k<spin_deg; k++){
-          ret(i+1,m,0,k) = lprod(m,0,k);
-        }
-      }
-    }
-    //general case for non-endpoint bonds
-    else{
-
-      //contract result with next site tensor
-      next = mps.chip(i+1,0);
-      prod = SV.contract(next, dims);
-      
-    }
-  }
-
-  return ret;
-}
-
-/*
-  Couples physical index of site tensor with a bond index to make a matrix
-  couples with the row index for left normalization
-*/
-MatrixXd couple_row_index(const Tensor<double,3>& site){
-
-  MatrixXd ret(site.dimension(0)*spin_deg, site.dimension(1));
-
-
-  for(int i=0; i<site.dimension(0); i++){
-    for(int j=0; j<site.dimension(1); j++){
-      for(int k=0; k<spin_deg; k++){
-        ret(site.dimension(0)*k + i, j) = site(i,j,k);
-      }
-    }
-  }
-
-  return ret;
-}
-
-/*
-  uncouples physical index from bond index to make a tensor
-  uncouples with row index
-*/
-Tensor<double,3> uncouple_row_index(const MatrixXd& m, int site){
-
-  Tensor<double,3> ret(D*Dw,D*Dw,spin_deg);
-  int dim0 = D*Dw;
-  int dim1 = D*Dw;
-  if(site == 0){
-    dim0 = 1;
-  }
-
-  for(int i=0; i<dim0; i++){
-    for(int j=0; j<dim1; j++){
-      for(int k=0; k<spin_deg; k++){
-        ret(i,j,k) = m(dim0*k + i, j);
-      }
-    }
-  }
-
-  return ret;
-}
-
-/*
   Puts input mps in mixed canonical form around input site index
 */
-Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
+Tensor<double,4> mps_mixed_canon(const Tensor<double,4>& mps, int center){
 
   Tensor<double,4> ret(mps_size,D,D,spin_deg);
   MatrixXd U;
@@ -638,17 +392,17 @@ Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
   for(int i=0; i<center; i++){
 
     //fist couple site will have rectangular bond matrices
-    if(pow(spin_deg,i) <= D){
+    if(pow(spin_deg,i) < D){
 
       //resize necessary matrices
       U.resize(pow(spin_deg,i+1),pow(spin_deg,i+1));
-      S.resize(pow(spin_deg,i+1),D);
-      V.resize(D,D);
+      S.resize(pow(spin_deg,i+1),pow(spin_deg,i+1));
+      V.resize(pow(spin_deg,i+1),D);
 
       //if not first iteration, copy previous result tensor into site matrix
       //coupling physical index with the row index
       if(i != 0){
-        site.resize(pow(spin_deg,i+1),D);
+        site.resize(int(pow(spin_deg,i+1)),D);
         for(int m=0; m<pow(spin_deg,i); m++){
           for(int n=0; n<site.cols(); n++){
             for(int k=0; k<spin_deg; k++){
@@ -659,7 +413,7 @@ Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
       }
 
       //perform SVD on site matrix, assign U,S,V
-      svd.compute(site, Eigen::ComputeFullU|Eigen::ComputeFullV);
+      svd.compute(site, Eigen::ComputeThinU|Eigen::ComputeThinV);
       S = svd.singularValues().asDiagonal();
       U = svd.matrixU();
       V = svd.matrixV().transpose();
@@ -686,7 +440,6 @@ Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
         }
 
         //fill SV tensor from S and V matrices
-        SV = Tensor<double,2>(D,D);
         for(int m=0; m<D; m++){
           for(int n=0; n<D; n++){
             SV(m,n) = S(m,m)*V(m,n);
@@ -694,8 +447,8 @@ Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
         }
 
         //resize matrices for the remaining iterations
-        U.resize(spin_deg*D,spin_deg*D);
-        S.resize(spin_deg*D,D);
+        U.resize(spin_deg*D,D);
+        S.resize(D,D);
         V.resize(D,D);
         site.resize(spin_deg*D,D);
         lprod = Tensor<double,3>(D,D,spin_deg);
@@ -737,7 +490,7 @@ Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
       }
 
       //perform SVD on site matrix, assign U,S,V
-      svd.compute(site, Eigen::ComputeFullU|Eigen::ComputeFullV);
+      svd.compute(site, Eigen::ComputeThinU|Eigen::ComputeThinV);
       S = svd.singularValues().asDiagonal();
       U = svd.matrixU();
       V = svd.matrixV().transpose();
@@ -803,7 +556,7 @@ Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
   for(int i=mps_size-1; i> center; i--){
 
     //first couple resulting matrices will be rectangular
-    if(pow(spin_deg, mps_size-i-1) <= D){
+    if(pow(spin_deg, mps_size-i-1) < D){
 
       //resize necessary matrices
       U.resize(D,D);
@@ -824,7 +577,7 @@ Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
       }
 
       //perform SVD on site matrix, assign U,S,V
-      svd.compute(site, Eigen::ComputeFullU|Eigen::ComputeFullV);
+      svd.compute(site, Eigen::ComputeThinU|Eigen::ComputeThinV);
       S = svd.singularValues().asDiagonal();
       U = svd.matrixU();
       V = svd.matrixV().transpose();
@@ -898,7 +651,7 @@ Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
       }
 
       //perform SVD on site matrix, assign U,S,V
-      svd.compute(site, Eigen::ComputeFullU|Eigen::ComputeFullV);
+      svd.compute(site, Eigen::ComputeThinU|Eigen::ComputeThinV);
       S = svd.singularValues().asDiagonal();
       U = svd.matrixU();
       V = svd.matrixV().transpose();
@@ -974,13 +727,129 @@ Tensor<double,4> mixed_canon(const Tensor<double,4>& mps, int center){
   return ret;
 }
 
+
+
 /*
-  Performes DMRG algorithm, returns ground state given a Hamiltonian and an initial guess
+  Puts a matrix product operator in mixed canonical form around the input center
+  same as putting mps in canonical form but two physical indexes of the mpo treated as a single, larger index
 */
-Tensor<double,4> DMRG(const Tensor<double,5>& H, const Tensor<double,4>& i){
+Tensor<double,5> mpo_mixed_canon(const Tensor<double,5>& mpo, int center){
 
-  Tensor<double,4> mps(mps_size,D,D,spin_deg);
-  return mps;
+  Tensor<double,5> ret(mps_size,D,D,spin_deg,spin_deg);
+  MatrixXd U;
+  MatrixXd S;
+  MatrixXd V;
+  MatrixXd site(int(pow(spin_deg,2)),D);
 
+  //SV stores contraction of S and V matrices in a Tensor
+  //will use same struct for right canonization even though it's technically US
+  Tensor<double,2> SV(D,D);
+  Tensor<double,4> next(D,D,spin_deg,spin_deg);
+  //SV contracted with next to produce prod
+  //one for left (l) and right(r) canonization
+  Tensor<double,4> lprod(D,D,spin_deg,spin_deg);
+  Tensor<double,4> rprod(D,D,spin_deg,spin_deg);
+
+  Eigen::JacobiSVD<MatrixXd> svd;
+  Eigen::array<Eigen::IndexPair<int>,1> dims = {Eigen::IndexPair<int>(1,0)};
+
+  //copy first site of mpo into site struct
+  //coupling physical indices with row index
+  for(int i=0; i<D; i++){
+    for(int j=0; j<spin_deg; j++){
+      for(int k=0; k<spin_deg; k++){
+        site(j*spin_deg + k,i) = mpo(0,0,i,j,k);
+      }
+    }
+  }
+
+  //PERFORM LEFT CANONIZATION
+  for(int i=0; i<center; i++){
+
+    //first couple sites will have rectangular bond matrices
+    if(pow(spin_deg,2*i) < D){
+
+      //resize necessary matrices
+      //U.resize(pow(spin_deg,     ))
+
+    }
+
+    //resulting bond matrix will be square
+    else{
+
+    }
+
+  }
+  
+  site.resize(D,int(pow(spin_deg,2)));
+  //copy last site of mpo into site matrix
+  //coupling physical indices with column index
+  for(int i=0; i<D; i++){
+    for(int j=0; j<spin_deg; j++){
+      for(int k=0; k<spin_deg; k++){
+        site(i,j*spin_deg +k) = mpo(mps_size-1,i,0,j,k);
+      }
+    }
+  }
+
+  //PERFORM RIGHT CANONIZATION
+  for(int i=mps_size-1; i>center; i--){
+
+  }
+
+  return ret;
+}
+
+/*
+  Returns inner product of Hamiltonian mpo and an mps in canonical form
+  Returns degree three tensor corresponding to bond indices and physical index connecting to the center
+*/
+Tensor<double,3> apply_H(const Tensor<double,5>& H, const Tensor<double,4> mps, int center){
+
+  Tensor<double,3> ret;
+
+  int Dw = H.dimension(3);
+
+  Tensor<double,4> adj(mps_size,D,D,spin_deg);
+  adj = t_adjoint(mps, center);
+  if(adj(0,0,0,0) == -1){
+    ret(0,0,0,0) = -1;
+    return ret;
+  }
+
+  //necessary structures for multiplication
+  Tensor<double,3> prev;          //indices (ai-1, bi-1, ai-1')
+  Tensor<double,4> W;             //(bi-1, bi, si, si')     s = sigma
+  Tensor<double,3> site;          //(ai-1', ai', si')
+  Tensor<double,3> adj_site;      //(ai, ai-1, si)
+  Tensor<double,4> temp1;         //(ai-1, bi-1, ai', si')      result of contracting prev and site over ai-1'
+  Tensor<double,4> temp2;         //(bi, si, ai-1, ai')         result of contracting W and temp1 over si', bi-1
+  Tensor<double,3> prod;          //(ai,bi,ai')                 result of contracting adj_site and temp_2 over si, ai-1
+
+  //indices contracted over to produce temp1, temp2, and prod
+  Eigen::array<Eigen::IndexPair<int>,1> contr1 = {Eigen::IndexPair<int>(2,0)};
+  Eigen::array<Eigen::IndexPair<int>,2> contr2 = { Eigen::IndexPair<int>(0, 1), Eigen::IndexPair<int>(3, 3)};
+  Eigen::array<Eigen::IndexPair<int>,2> contr3 = { Eigen::IndexPair<int>(1, 2), Eigen::IndexPair<int>(2, 1)};
+
+  //compute left block
+  for(int i=0; i<center; i++){
+
+    //be careful with nonrectangular bond matrices
+    if(pow(spin_deg,i) < D){
+
+      if(i == 0){
+        //resize necessary structs
+        site.resize(1,spin_deg,spin_deg);
+        adj_site.resize(spin_deg,1,spin_deg);
+        //not using previous result, compute result into prev so you don't have to copy it in later
+        prev.resize(spin_deg,Dw,spin_deg);
+        W.resize(1,Dw,spin_deg,spin_deg);
+        temp1.resize(1,1,spin_deg,spin_deg);
+      }
+
+         
+    }
+
+  }
 
 }
