@@ -15,7 +15,6 @@ def WaveFunction1_test1(wavefunction):
 def psi(coords,ions):
     #variational parameter
     a = 0.5
-
     return math.exp(-a*(np.dot(coords[0],coords[0])+np.dot(coords[1],coords[1])))
 
 
@@ -24,74 +23,136 @@ def VMC(wf,numSteps):
   R=np.zeros((2,3),float)
   movesAttempted=0.0
   movesAccepted=0.0
-  #displacement parameter
-  s=.05
+  energies = []
 
   for step in range(numSteps):
      for ptcl in range(len(R)):
         
         #randomly displace particle
-        sign = np.random.randint(2)
-        dir = np.random.randint(3)
-        R[ptcl][dir] = R[ptcl][dir] + ((-1)**sign)*s
-
-        p = wf.psi(R)
+        disp = [.2*np.random.normal(),.2*np.random.normal(),.2*np.random.normal()]
+        orig = R.copy()
+        R[ptcl] += disp
+        
+        p = ((wf.psi(R))**2)/((wf.psi(orig))**2)
         r = np.random.random()
 
         #revert if rejecting
         if(p < r):
-            R[ptcl][dir] = R[ptcl][dir] + ((-1)**sign)*s
+            R[ptcl] -= disp
         else:
             movesAccepted += 1
+            energies.append(wf.LocalEnergy(R))
         
         movesAttempted += 1
 
       # here you will compute other things in the next steps
-  print ("Acceptance ratio: ", movesAccepted/movesAttempted)
-  return
+  #print ("Acceptance ratio: ", movesAccepted/movesAttempted)
+  return energies
 
-def LaplacianPsiOverPsi(wavefunction, coords, ions):
-    #returns kinetic term of local energy
-    lp = 0.0
-    s = .05
-    ps = wavefunction(coords,ions)
-    for i in range(3):
+def linOptimize(wf):
 
-        for j in range(len(coords)):
-            coords[j][i] += s
-        psp = wavefunction(coords,ions)
-  
-        for j in range(len(coords)):
-            coords[j][i] -= 2*s
-        psm = wavefunction(coords,ions)
+    opt_list = []
+    numSteps = 1000
 
-        for j in range(len(coords)):
-            coords[j][i] += s
+    for i in range(10):
+        wf.SetAlpha(.1+.1*i)
+        e = VMC(wf,numSteps)
+        opt_list.append([.1+.1*i,np.mean(e),np.std(e)/math.sqrt(numSteps)])
 
-        lp += (psp+psm-2*ps)/(s**2)
+    opt = 0
+    for i in range(len(opt_list)):
+        if(opt_list[i][1]<opt_list[opt][1]):
+            opt = i
+    #returns index of optimum alpha in list
+    return (np.array(opt_list), opt)
 
-    return (-1*lp/(2*ps))
+def BondLength(wf):
+
+    bondList = []
+    ions = np.zeros((2,3),float)
+
+    ions[0][0] = .1
+    ions[1][0] = -.1
+
+    #check bond lengths from .2 to 2, incrementing by .2
+    for i in range(1,10):
+        wf.SetIons(ions)
+        (e, opta) = linOptimize(wf)
+        bondList.append([.2*i, np.mean(e[:,1]), np.std(e[:,1])/math.sqrt(len(e[:,1]))])
+
+        ions[0][0] += .1
+        ions[1][0] -= .1
+
+    opt = 0
+    for i in range(len(bondList)):
+        if(bondList[i][1] < bondList[opt][1]):
+            opt = i
+    #returns index of optimum bond length
+    return(opt, np.array(bondList))
 
 
-def LocalEnergy(wavefunction, coords, ions):
-    #returns potential term of local energy
-    V = 0.0
-    for i in range(len(coords)):
-        for j in range(len(ions)):
-            rie = coords[i] - ions[j]
-            V += -1/(math.sqrt(np.dot(rie,rie)))
+#optimizes Wavefunction2 object with parameters alpha and beta
+def LinOptJastrow(wf):
+    #index of best alpha/beta
+    bestAlpha = 0
+    bestBeta = 0
+    N=10
+    alphaMat = np.zeros((N,N),float)
+    betaMat = np.zeros((N,N),float)
+    EMat = np.zeros((N,N),float)
+
+    inc = .99/N
+
+    for i in range(N):
+        alphaMat[i].fill(.01 + inc*i)
+        betaMat[:,i].fill(.01 + inc*i)
     
-    for i in range(len(coords)-1):
-        for j in range(i+1,len(coords)):
-            ree = coords[i] - coords[j]
-            V += 1/(math.sqrt(np.dot(ree,ree)))
+    for i in range(N):
+        for j in range(N):
+            wf.SetParams(alphaMat[i][j], betaMat[i][j])
+            EMat[i][j] = np.mean(VMC(wf,1000))
+            if(EMat[i][j] < EMat[bestAlpha][bestBeta]):
+                bestAlpha = i
+                bestBeta = j
 
-    for i in range(len(ions)-1):
-        for j in range(i+1,len(ions)):
-            rii = ions[i] - ions[j]
-            V += 1/(math.sqrt(np.dot(rii,rii)))
-    
-    return V + LaplacianPsiOverPsi(wavefunction, coords, ions)
+
+    return(alphaMat,betaMat,EMat,(bestAlpha,bestBeta))
+
+
+def BondLengthJastrow(wf):
+
+    bondList = []
+    ions = np.zeros((2,3),float)
+
+    ions[0][0] = .1
+    ions[1][0] = -.1
+
+    #check bond lengths from .2 to 2, incrementing by .2
+    for i in range(1,10):
+        wf.SetIons(ions)
+        (aMat, bMat, e, (opta,optb)) = LinOptJastrow(wf)
+        bondList.append([.2*i, np.mean(e[:,1]), np.std(e[:,1])/math.sqrt(len(e[:,1]))])
+
+        ions[0][0] += .1
+        ions[1][0] -= .1
+
+    opt = 0
+    for i in range(len(bondList)):
+        if(bondList[i][1] < bondList[opt][1]):
+            opt = i
+    #returns index of optimum bond length
+    return(opt, np.array(bondList))
+
+
+
+      
+
+def min(a,b):
+    if(a > b):
+        return b
+    else:
+        return a
+
 
 
 
@@ -174,11 +235,114 @@ class WaveFunctionClass:
     
         return V + self.LaplacianPsiOverPsi(coords)
     
+class WaveFunction2:
+
+    def SetIons(self, R):
+        self.ions = R
+        return
+
+    def SetParams(self, a, b):
+        self.alpha = a
+        self.beta = b
+        return
+
+    def psi(self, coords):
+        wf = WaveFunctionClass()
+        wf.SetAlpha(self.alpha)
+        wf.SetIons(self.ions)
+        prod = wf.psi(coords)
+
+        r12 = math.sqrt(np.dot(coords[0]-coords[1],coords[0]-coords[1]))
+        prod = prod*math.exp(r12/(2+math.sqrt(2/self.beta)*r12))
+
+        for i in range(len(coords)):
+            for j in range(len(self.ions)):
+                rij = math.sqrt(np.dot(coords[i]-self.ions[j],coords[i]-self.ions[j]))
+                prod = prod*math.exp(-rij/(1+(1/math.sqrt(self.beta)*rij)))
+
+        return prod
+    
+    def LaplacianPsiOverPsi(self, coords):
+    #returns kinetic term of local energy
+        lp = 0.0
+        s = .05
+        ps = self.psi(coords)
+        for i in range(3):
+
+            for j in range(len(coords)):
+                coords[j][i] += s
+            psp = self.psi(coords)
+
+            for j in range(len(coords)):
+                coords[j][i] -= 2*s
+            psm = self.psi(coords)
+
+            for j in range(len(coords)):
+                coords[j][i] += s
+
+            lp += (psp+psm-2*ps)/(s**2)
+        return (-1*lp/(2*ps))
+    
+    def LocalEnergy(self, coords):
+    #returns potential term of local energy
+        V = 0.0
+        for i in range(len(coords)):
+            for j in range(len(self.ions)):
+                rie = coords[i] - self.ions[j]
+                V += -1/(math.sqrt(np.dot(rie,rie)))
+    
+        for i in range(len(coords)-1):
+            for j in range(i+1,len(coords)):
+                ree = coords[i] - coords[j]
+                V += 1/(math.sqrt(np.dot(ree,ree)))
+
+        for i in range(len(self.ions)-1):
+            for j in range(i+1,len(self.ions)):
+                rii = self.ions[i] - self.ions[j]
+                V += 1/(math.sqrt(np.dot(rii,rii)))
+    
+        return V + self.LaplacianPsiOverPsi(coords)
+
+    
+    
     
 
-    
+#Comparing kinetic/potential energy with/without the Jastrow factor
 
+# wf2 = WaveFunction2()
+# wf2.SetParams(.3,.3)
+# wf2.SetIons(np.array([[0.7,0.0,0.0],[-0.7,0.0,0.0]]))
+# wf=WaveFunctionClass()
+# wf.SetIons(np.array([[0.7,0.0,0.0],[-0.7,0.0,0.0]]))
+# wf.SetAlpha(0.5)
+# x = []
+# y = []
+# for a in np.arange(-2.0,2.0,.01):
+#     x.append(a)
+#     y.append([wf.LaplacianPsiOverPsi(np.array([[.4,0,0],[a,0,0]])),wf2.LaplacianPsiOverPsi(np.array([[.4,0,0],[a,0,0]]))])
+# y = np.array(y)
+# plt.plot(x,y[:,0])
+# plt.title('Kinetic Energy without Jastrow')
+# plt.ylim(-10,10)
+# plt.show()
+# plt.plot(x,y[:,1])
+# plt.title("Kinetic Energy with Jastrow")
+# plt.show()
 
+# x = []
+# y = []
+# for a in np.arange(-2.0,2.0,.01):
+#     x.append(a)
+#     y.append([wf.LocalEnergy(np.array([[.4,0,0],[a,0,0]])) - wf.LaplacianPsiOverPsi(np.array([[.4,0,0],[a,0,0]])), wf2.LocalEnergy(np.array([[.4,0,0],[a,0,0]])) - wf2.LaplacianPsiOverPsi(np.array([[.4,0,0],[a,0,0]]))])
+# y = np.array(y)
+# plt.plot(x,y[:,0])
+# plt.title('Potential Energy without Jastrow')
+# plt.ylim(-10,10)
+# plt.show()
+# plt.plot(x,y[:,1])
+# plt.title("Potential Energy with Jastrow")
+# plt.ylim(-10,10)
+# plt.show()
 
 #actual test
 if(WaveFunction1_test1(psi)):
@@ -186,19 +350,14 @@ if(WaveFunction1_test1(psi)):
 else:
     print("Wavefunction Test Failed")
 
+
 myHist=Histogram()
 myHist.Init(-10,10,100)
 sigma=2.0
 randNums=np.random.randn(10000)*sigma
 for r in randNums:
     myHist.Add(r)
-myHist.Plot()
-
-R=np.zeros((2,3),float)
-R[0]=[1.0,0.3,0.2]
-R[1]=[2.0,-0.2,0.1]
-ions=np.array([[-0.7,0.0,0.0],[0.7,0.0,0.0]])
-print(LocalEnergy(psi,R,ions))
+#myHist.Plot()
 
 wf=WaveFunctionClass()
 wf.SetIons(np.array([[0.7,0.0,0.0],[-0.7,0.0,0.0]]))
@@ -212,3 +371,43 @@ print ("The acceptance ratio of this VMC run should be about 0.323 and plot the 
 eList=VMC(wf,10000)
 #myStats=scipy.stats.Stats(np.array(eList))
 #print ("Your statistics should be approximately  (-0.885, 1.325, 0.028, 5.613)",myStats)
+
+(optData, bestAlpha) = linOptimize(wf)
+print("Optimized alpha is:", optData[bestAlpha][0])
+print("Energy data:",optData)
+plt.errorbar(optData[:,0], optData[:,1], optData[:,2],fmt='.')
+plt.xlabel("Alpha")
+plt.ylabel("Energy")
+plt.title("Average Energy vs Alpha")
+plt.show()
+
+
+fit = np.polyfit(optData[:,0], optData[:,1], 2)
+print("The minima is at:",-fit[1]/(2*fit[0]))
+xi = np.arange(0.0,1.0,.01)
+plt.plot(xi,fit[0]*xi*xi+fit[1]*xi+fit[2])
+plt.title("Quadratic fit")
+plt.xlabel("Alpha")
+plt.ylabel("Energy")
+plt.show()
+
+# print("Optimizing Bond Length")
+# (optBond, bondList) = BondLength(wf)
+# print("Optimum bong length:",bondList[optBond][0])
+# plt.errorbar(bondList[:,0],bondList[:,1],bondList[:,2],fmt='.')
+# plt.title("Optimized Bond Length")
+# plt.xlabel("Bond Length")
+# plt.ylabel("Energy")
+# plt.show()
+
+wf2 = WaveFunction2()
+wf2.SetParams(.5,.5)
+wf2.SetIons(np.array([[0.7,0.0,0.0],[-0.7,0.0,0.0]]))
+(alphaMat,betaMat,EMat,(bestAlpha,bestBeta)) = LinOptJastrow(wf2)
+print("Best Alpha:",alphaMat[bestAlpha][bestAlpha])
+print("Best Beta:",betaMat[bestBeta][bestBeta])
+plt.clf()
+plt.pcolor(alphaMat,betaMat,EMat)
+plt.colorbar()
+plt.title("Optimizing Jastrow")
+plt.show()
